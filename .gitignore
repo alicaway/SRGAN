@@ -1,0 +1,6 @@
+# Original Real-ESRGAN download (70 MB); the site uses real_esrgan_x4plus_f16w.onnx
+real_esrgan_x4plus.onnx
+real_esrgan_x4plus.data
+
+# Local model comparison images
+comparison/

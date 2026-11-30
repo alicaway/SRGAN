@@ -27,6 +27,16 @@
   h1 { font-size: 1.6rem; margin: 0 0 4px; letter-spacing: -0.01em; }
   .sub { color: var(--muted); margin: 0 0 24px; }
 
+  .options {
+    display: grid; gap: 12px; margin-bottom: 16px; padding: 16px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+  }
+  .options fieldset { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px 24px; }
+  .options legend { font-weight: 600; margin-bottom: 6px; padding: 0; }
+  .options label { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
+  .options input { accent-color: var(--accent); margin-top: 4px; }
+  .options small { display: block; color: var(--muted); font-size: .85rem; }
+
   #drop {
     display: grid; place-items: center; text-align: center; gap: 8px;
     min-height: 220px; padding: 24px; border: 2px dashed var(--line); border-radius: 14px;
@@ -78,7 +88,19 @@
 <body>
 <main>
   <h1>SRGAN Upscaler</h1>
-  <p class="sub">Make an image 4× larger with a neural network. It runs in your browser, so your image is never uploaded.</p>
+  <p class="sub">Make an image up to 4× larger and sharper with a neural network. It runs in your browser, so your image is never uploaded.</p>
+
+  <div class="options">
+    <fieldset>
+      <legend>Model</legend>
+      <label><input type="radio" name="model" value="realesrgan" checked>
+        <span>Real-ESRGAN<small>Best for real photos. Slower, 36 MB download.</small></span></label>
+      <label><input type="radio" name="model" value="srgan">
+        <span>SRGAN<small>Faster, 6 MB download. Best for clean, sharp images.</small></span></label>
+    </fieldset>
+    <label><input type="checkbox" id="shrink">
+      <span>Blurry photo: halve its size first<small>Helps with out-of-focus or shaky phone photos, such as a whiteboard or screen. The result is 2× the original size instead of 4×.</small></span></label>
+  </div>
 
   <label id="drop" for="file">
     <div>
@@ -110,26 +132,39 @@
         <img id="before" alt="Original image">
         <div id="divider"></div>
         <span class="tag l">Original</span>
-        <span class="tag r">SRGAN 4×</span>
+        <span class="tag r" id="afterTag">Upscaled</span>
       </div>
     </div>
     <input id="split" type="range" min="0" max="100" value="50" aria-label="Before/after split">
     <p class="note" id="info"></p>
   </section>
 
-  <footer>The model is about 6 MB. The first visit also downloads the onnxruntime-web engine, then your browser caches both.</footer>
+  <footer>The first time you use a model, your browser downloads it along with the onnxruntime-web engine, then caches them. Upscalers make text look sharper but can get letters wrong, so check anything important against the original.</footer>
 </main>
 
 <script>
-const MAX_INPUT_PIXELS = 1_000_000;   // output is 16x this; keeps canvases within browser limits
+const MAX_INPUT_PIXELS = 1_000_000;   // pixels fed to the model; output is 16x this, within browser canvas limits
+const MODEL_NAMES = { realesrgan: "Real-ESRGAN", srgan: "SRGAN" };
 
 const $ = (id) => document.getElementById(id);
 const statusEl = $("status"), bar = $("bar"), drop = $("drop"), fileInput = $("file");
 const result = $("result"), compare = $("compare"), after = $("after"), before = $("before");
-let ready = false, busy = false, backend = "", outName = "upscaled.png", started = 0, note = "";
+let busy = false, backend = "", outName = "upscaled.png", started = 0, note = "";
+const loaded = new Set();
 
 const worker = new Worker("worker.js", { type: "module" });
-worker.postMessage({ type: "init" });
+const selectedModel = () => document.querySelector('input[name="model"]:checked').value;
+const backendText = () => backend === "webgpu" ? "your GPU (WebGPU)" : "your CPU (WebAssembly), which is slower";
+
+// Start downloading the chosen model straight away, so it's ready by the time an image is dropped.
+function preload() {
+  const m = selectedModel();
+  if (loaded.has(m)) { if (!busy) setStatus(`${MODEL_NAMES[m]} is ready. Running on ${backendText()}.`); return; }
+  if (!busy) setStatus(`Loading ${MODEL_NAMES[m]}…`);
+  worker.postMessage({ type: "load", model: m });
+}
+document.querySelectorAll('input[name="model"]').forEach((r) => r.addEventListener("change", preload));
+preload();
 
 function setStatus(text, isError = false) {
   statusEl.textContent = text;
@@ -137,9 +172,15 @@ function setStatus(text, isError = false) {
 }
 
 worker.onmessage = ({ data }) => {
-  if (data.type === "ready") {
-    ready = true; backend = data.backend;
-    setStatus(`Ready. Running on ${backend === "webgpu" ? "your GPU (WebGPU)" : "your CPU (WebAssembly), which is slower"}.`);
+  if (data.type === "loading") {
+    const mb = (n) => (n / 1e6).toFixed(1);
+    if (!busy || !loaded.has(data.label)) {
+      setStatus(`Downloading ${MODEL_NAMES[data.label]}: ${mb(data.loaded)}${data.total ? ` of ${mb(data.total)}` : ""} MB…`);
+    }
+  } else if (data.type === "ready") {
+    loaded.add(data.model); backend = data.backend;
+    if (!busy) setStatus(`${MODEL_NAMES[data.model]} is ready. Running on ${backendText()}.`);
+    else setStatus("Upscaling…");
   } else if (data.type === "progress") {
     bar.max = data.total; bar.value = data.done;
     setStatus(`Upscaling… tile ${data.done} of ${data.total}`);
@@ -160,7 +201,6 @@ worker.onmessage = ({ data }) => {
 
 async function handleFile(file) {
   if (!file || !file.type.startsWith("image/")) { setStatus("That isn't an image file.", true); return; }
-  if (!ready) { setStatus("The model is still loading. Try again in a moment.", true); return; }
   if (busy) return;
   busy = true;
 
@@ -168,25 +208,41 @@ async function handleFile(file) {
   try { bmp = await createImageBitmap(file); }
   catch { busy = false; setStatus("Couldn't read that image.", true); return; }
 
-  let w = bmp.width, h = bmp.height; note = "";
+  const model = selectedModel(), shrink = $("shrink").checked ? 2 : 1;
+  const notes = [];
+
+  // Size fed to the model: optionally halved for blurry photos, then capped.
+  let w = Math.max(1, Math.floor(bmp.width / shrink)), h = Math.max(1, Math.floor(bmp.height / shrink));
+  if (shrink > 1) notes.push(`Halved to ${w}×${h}px before upscaling (blurry photo option).`);
   if (w * h > MAX_INPUT_PIXELS) {
     const k = Math.sqrt(MAX_INPUT_PIXELS / (w * h));
     w = Math.floor(w * k); h = Math.floor(h * k);
-    note = `The input was ${bmp.width}×${bmp.height}px, so it was first shrunk to ${w}×${h}px to keep the output a manageable size.`;
+    notes.push(`The image is large, so it was shrunk to ${w}×${h}px before upscaling to keep the output a manageable size.`);
   }
-  const c = new OffscreenCanvas(w, h), ctx = c.getContext("2d");
-  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, w, h);   // flatten transparency onto white
-  ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(bmp, 0, 0, w, h);
-  const { data } = ctx.getImageData(0, 0, w, h);
+  note = notes.join(" ");
 
+  const draw = (cw, ch) => {
+    const c = new OffscreenCanvas(cw, ch), ctx = c.getContext("2d");
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, cw, ch);   // flatten transparency onto white
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(bmp, 0, 0, cw, ch);
+    return c;
+  };
+  const { data } = draw(w, h).getContext("2d").getImageData(0, 0, w, h);
+
+  // "Before" shows the photo as uploaded (capped to the output size), not the shrunk model input.
+  const bw = Math.min(bmp.width, w * 4), bh = Math.min(bmp.height, h * 4);
   if (before.src) URL.revokeObjectURL(before.src);
-  before.src = URL.createObjectURL(await c.convertToBlob());
-  outName = file.name.replace(/\.[^.]+$/, "") + "_x4.png";
+  before.src = URL.createObjectURL(await draw(bw, bh).convertToBlob());
+  const factor = +((w * 4) / bmp.width).toFixed(2);
+  bmp.close();
+  outName = `${file.name.replace(/\.[^.]+$/, "")}_${model}_x${factor}.png`;
+  $("afterTag").textContent = `${MODEL_NAMES[model]} ${factor}×`;
 
   result.hidden = true; bar.hidden = false; bar.value = 0;
-  setStatus("Upscaling…"); started = performance.now();
-  worker.postMessage({ type: "upscale", width: w, height: h, rgba: data }, [data.buffer]);
+  setStatus(loaded.has(model) ? "Upscaling…" : `Loading ${MODEL_NAMES[model]}…`);
+  started = performance.now();
+  worker.postMessage({ type: "upscale", model, width: w, height: h, rgba: data }, [data.buffer]);
 }
 
 function applyZoom() {
